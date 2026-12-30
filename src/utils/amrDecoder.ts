@@ -57,7 +57,7 @@ export async function decodeAmrAudio(
   await amr.initWithBlob(blob);
 
   // Retrieve raw samples decoded by benz-amr-recorder
-  const samples: Float32Array = (amr as any)._samples;
+  const samples = (amr as unknown as { _samples?: Float32Array })._samples;
   if (!samples || samples.length === 0) {
     amr.destroy();
     throw new Error('無法從 AMR 檔案中解析出音訊樣本。');

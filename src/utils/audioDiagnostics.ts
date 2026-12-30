@@ -276,6 +276,18 @@ export function analyzeAudioBinary(buffer: ArrayBuffer, fileName: string): Diagn
 }
 
 /**
+ * Checks whether bytes start with a known non-AMR audio container magic header
+ */
+function hasKnownNonAmrHeader(bytes: Uint8Array): boolean {
+  if (bytes.length >= 4 && readAscii(bytes, 0, 4) === 'RIFF') return true;
+  if (bytes.length >= 3 && readAscii(bytes, 0, 3) === 'ID3') return true;
+  if (bytes.length >= 4 && readAscii(bytes, 0, 4) === 'fLaC') return true;
+  if (bytes.length >= 4 && readAscii(bytes, 0, 4) === 'OggS') return true;
+  if (bytes.length >= 8 && readAscii(bytes, 4, 4) === 'ftyp') return true;
+  return false;
+}
+
+/**
  * Repairs binary-level container issues (WAV ChunkSize, MP3 leading garbage, AMR header).
  * Returns repaired ArrayBuffer.
  */
@@ -283,9 +295,9 @@ export function repairAudioBinary(buffer: ArrayBuffer, fileName: string): { repa
   let bytes = new Uint8Array(buffer.slice(0));
   const logs: string[] = [];
 
-  // 1. AMR / ARM Repair
-  if (isAmrFileName(fileName) || !isAmrBuffer(bytes.buffer)) {
-    if (bytes.length > 0 && !isAmrBuffer(bytes.buffer)) {
+  // 1. AMR / ARM Repair (strictly guard against corrupting non-AMR containers)
+  if (isAmrFileName(fileName) && !hasKnownNonAmrHeader(bytes) && !isAmrBuffer(bytes.buffer)) {
+    if (bytes.length > 0) {
       const firstByte = bytes[0];
       const isLikelyRawAmr = (firstByte & 0x80) === 0 && ((firstByte >> 3) & 0x0f) <= 8;
       if (isLikelyRawAmr) {
@@ -373,34 +385,56 @@ export function analyzeAudioBufferQuality(audioBuffer: AudioBuffer): {
       channelSum += data[i];
     }
 
-    totalDCOffset += channelSum / length;
+    totalDCOffset += length > 0 ? channelSum / length : 0;
   }
 
-  const dcOffset = totalDCOffset / numChannels;
+  const dcOffset = numChannels > 0 ? totalDCOffset / numChannels : 0;
   const totalSamples = length * numChannels;
   const clippingPercentage = totalSamples > 0 ? (clippingSamples / totalSamples) * 100 : 0;
 
-  // Leading and trailing silence check (threshold: 0.005)
+  // Leading and trailing silence check across all channels (threshold: 0.005)
   const threshold = 0.005;
+  const channelArrays = Array.from({ length: numChannels }, (_, c) => audioBuffer.getChannelData(c));
   let firstNonSilentIndex = length;
-  let lastNonSilentIndex = 0;
+  let lastNonSilentIndex = -1;
 
-  const monoData = audioBuffer.getChannelData(0);
   for (let i = 0; i < length; i++) {
-    if (Math.abs(monoData[i]) > threshold) {
+    let hasSignal = false;
+    for (let c = 0; c < numChannels; c++) {
+      if (Math.abs(channelArrays[c][i]) > threshold) {
+        hasSignal = true;
+        break;
+      }
+    }
+    if (hasSignal) {
       firstNonSilentIndex = i;
       break;
     }
   }
-  for (let i = length - 1; i >= 0; i--) {
-    if (Math.abs(monoData[i]) > threshold) {
-      lastNonSilentIndex = i;
-      break;
+
+  if (firstNonSilentIndex < length) {
+    for (let i = length - 1; i >= firstNonSilentIndex; i--) {
+      let hasSignal = false;
+      for (let c = 0; c < numChannels; c++) {
+        if (Math.abs(channelArrays[c][i]) > threshold) {
+          hasSignal = true;
+          break;
+        }
+      }
+      if (hasSignal) {
+        lastNonSilentIndex = i;
+        break;
+      }
     }
   }
 
-  const leadingSilenceSeconds = firstNonSilentIndex < length ? firstNonSilentIndex / sampleRate : duration;
-  const trailingSilenceSeconds = lastNonSilentIndex > 0 ? (length - 1 - lastNonSilentIndex) / sampleRate : 0;
+  const isAllSilent = firstNonSilentIndex >= length || lastNonSilentIndex < 0;
+  const leadingSilenceSeconds = isAllSilent
+    ? duration
+    : firstNonSilentIndex / sampleRate;
+  const trailingSilenceSeconds = isAllSilent
+    ? 0
+    : Math.max(0, (length - 1 - lastNonSilentIndex) / sampleRate);
 
   const stats: AudioQualityStats = {
     duration,
@@ -490,24 +524,45 @@ export function repairAudioBufferQuality(
   let startIdx = 0;
   let endIdx = audioBuffer.length;
 
-  // Trim silence if requested
-  if (options.trimSilence) {
+  // Trim silence if requested (scan max abs across all channels)
+  if (options.trimSilence && audioBuffer.length > 0) {
     const threshold = 0.005;
-    const mono = audioBuffer.getChannelData(0);
+    const channelArrays = Array.from({ length: numChannels }, (_, c) => audioBuffer.getChannelData(c));
+    let firstNonSilent = -1;
+    let lastNonSilent = -1;
+
     for (let i = 0; i < audioBuffer.length; i++) {
-      if (Math.abs(mono[i]) > threshold) {
-        startIdx = Math.max(0, i - Math.floor(sampleRate * 0.05)); // keep 50ms padding
+      let maxAbs = 0;
+      for (let c = 0; c < numChannels; c++) {
+        const abs = Math.abs(channelArrays[c][i]);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+      if (maxAbs > threshold) {
+        firstNonSilent = i;
         break;
       }
     }
-    for (let i = audioBuffer.length - 1; i >= 0; i--) {
-      if (Math.abs(mono[i]) > threshold) {
-        endIdx = Math.min(audioBuffer.length, i + Math.floor(sampleRate * 0.05));
-        break;
+
+    if (firstNonSilent >= 0) {
+      for (let i = audioBuffer.length - 1; i >= firstNonSilent; i--) {
+        let maxAbs = 0;
+        for (let c = 0; c < numChannels; c++) {
+          const abs = Math.abs(channelArrays[c][i]);
+          if (abs > maxAbs) maxAbs = abs;
+        }
+        if (maxAbs > threshold) {
+          lastNonSilent = i;
+          break;
+        }
       }
-    }
-    if (startIdx > 0 || endIdx < audioBuffer.length) {
-      logs.push(`裁切首尾冗餘靜音 (${(startIdx / sampleRate).toFixed(2)}s ~ ${((audioBuffer.length - endIdx) / sampleRate).toFixed(2)}s)。`);
+
+      const padding = Math.floor(sampleRate * 0.05); // keep 50ms padding
+      startIdx = Math.max(0, firstNonSilent - padding);
+      endIdx = Math.min(audioBuffer.length, Math.max(startIdx + 1, lastNonSilent + padding));
+
+      if (startIdx > 0 || endIdx < audioBuffer.length) {
+        logs.push(`裁切首尾冗餘靜音 (${(startIdx / sampleRate).toFixed(2)}s ~ ${((audioBuffer.length - endIdx) / sampleRate).toFixed(2)}s)。`);
+      }
     }
   }
 
@@ -516,18 +571,19 @@ export function repairAudioBufferQuality(
 
   for (let c = 0; c < numChannels; c++) {
     const srcData = audioBuffer.getChannelData(c).subarray(startIdx, endIdx);
+    const copyLen = srcData.length;
     const dstData = newBuffer.getChannelData(c);
 
     // 1. Calculate DC offset
     let sum = 0;
-    for (let i = 0; i < newLength; i++) {
+    for (let i = 0; i < copyLen; i++) {
       sum += srcData[i];
     }
-    const channelDc = sum / newLength;
+    const channelDc = copyLen > 0 ? sum / copyLen : 0;
 
     // Apply DC offset removal
     const applyDc = options.removeDcOffset && Math.abs(channelDc) > 0.002;
-    for (let i = 0; i < newLength; i++) {
+    for (let i = 0; i < copyLen; i++) {
       dstData[i] = applyDc ? srcData[i] - channelDc : srcData[i];
     }
 
@@ -594,7 +650,7 @@ export async function autoDecodeWithRepair(
       report.repairLogs.push('以 AMR/ARM 專屬解碼引擎成功解碼。');
       report.repairedAudioBuffer = decodedAmr;
       return { audioBuffer: decodedAmr, report };
-    } catch (err) {
+    } catch {
       report.repairLogs.push(`原生 AMR 解碼失敗，嘗試執行二進位結構修復...`);
     }
   }
@@ -604,7 +660,7 @@ export async function autoDecodeWithRepair(
     const decoded = await audioContext.decodeAudioData(arrayBuffer.slice(0));
     report.repairedAudioBuffer = decoded;
     return { audioBuffer: decoded, report };
-  } catch (initialErr) {
+  } catch {
     report.repairLogs.push('標準解碼器遭遇錯誤，啟動自動修復程序...');
   }
 
@@ -622,7 +678,7 @@ export async function autoDecodeWithRepair(
       report.status = 'healthy';
       report.repairedAudioBuffer = decodedAmr;
       return { audioBuffer: decodedAmr, report };
-    } catch (amrErr) {
+    } catch {
       report.repairLogs.push('AMR 修復解碼再次失敗。');
     }
   }

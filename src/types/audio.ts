@@ -24,6 +24,37 @@ export interface TrackState {
   playbackOffset: number;
 }
 
+export interface EqBand {
+  id: string;
+  label: string;
+  frequency: number;
+  type: BiquadFilterType;
+  gain: number;
+  q: number;
+}
+
+export interface EqSettings {
+  enabled: boolean;
+  preset: string;
+  bands: EqBand[];
+  highPassHz: number;
+  lowPassHz: number;
+}
+
+export type TrackHeightMode = 'compact' | 'normal' | 'tall';
+
+export interface ToastMessage {
+  id: number;
+  type: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+}
+
+export interface ExportRequest {
+  mode: 'main' | 'selection' | 'mixed' | 'clip';
+  clipId?: number;
+  suggestedName?: string;
+}
+
 export interface Settings {
   shortcuts: {
     play: string;
@@ -36,6 +67,9 @@ export interface Settings {
     speed15: string;
     speed2: string;
     toggleClips: string;
+    zoomIn: string;
+    zoomOut: string;
+    zoomReset: string;
   };
   seekStep: number;
   mobileModalMode: boolean;
